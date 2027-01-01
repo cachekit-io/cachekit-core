@@ -531,10 +531,13 @@ impl TenantKeyring {
         aad: &[u8],
         out: &mut [u8],
     ) -> Result<usize, EncryptionError> {
-        self.first_authenticated(|index| {
+        let result = self.first_authenticated(|index| {
             self.decrypt_at_into(index, encryptor, ciphertext, aad, out)
-        })
-        .map(|((), index)| index)
+        });
+        if matches!(result, Err(EncryptionError::AuthenticationFailed)) {
+            out.fill(0); // a zeroized ring fails without an attempt that would
+        }
+        result.map(|((), index)| index)
     }
 
     /// Run `attempt` on each entry in order until one authenticates. Any error
@@ -969,6 +972,13 @@ mod tests {
             ring.encrypt(&encryptor, b"x", AAD),
             Err(EncryptionError::KeyringIndexOutOfRange { index: 0, count: 0 })
         ));
+        // A read fails as a wrong key does, and zeroes the buffer as one does.
+        let mut out = *b"secret";
+        assert!(matches!(
+            ring.decrypt_into(&encryptor, &encrypt_under(&K2, b"secret"), AAD, &mut out),
+            Err(EncryptionError::AuthenticationFailed)
+        ));
+        assert_eq!(out, [0; 6]);
 
         fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<TenantKeyring>();

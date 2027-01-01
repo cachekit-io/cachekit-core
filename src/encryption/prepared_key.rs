@@ -238,7 +238,9 @@ impl<T> Drop for WipedOnDrop<T> {
     fn drop(&mut self) {
         // SAFETY: initialized since `new`, and nothing reads it as `T` again.
         unsafe { self.0.assume_init_drop() };
-        self.0.zeroize();
+        // As a slice, because that impl writes byte by byte. The one for a lone
+        // `MaybeUninit` is a typed write, which need not reach padding.
+        std::slice::from_mut(&mut self.0).zeroize();
     }
 }
 
@@ -251,30 +253,32 @@ mod tests {
     const NONCE: [u8; NONCE_LEN] = [0xA5; NONCE_LEN];
     const AAD: &[u8] = b"cachekit:v3:tenant:ns";
 
-    /// Drop a cipher state in place and return its bytes before and after.
-    fn bytes_around_drop<T>(value: T) -> (Vec<u8>, Vec<u8>) {
+    /// Drop `value` in place and return the bytes it leaves behind.
+    fn bytes_after_drop<T>(value: T) -> Vec<u8> {
         let mut slot = ManuallyDrop::new(WipedOnDrop::new(value));
-        let start = std::ptr::addr_of!(*slot).cast::<u8>();
-        let read = || -> Vec<u8> {
-            (0..size_of::<T>())
-                // SAFETY: in bounds of `slot`, which outlives this call.
-                .map(|i| unsafe { start.add(i).read_volatile() })
-                .collect()
-        };
-        let before = read();
-        // SAFETY: dropped once here; ManuallyDrop never drops it again.
-        unsafe { ManuallyDrop::drop(&mut slot) };
-        (before, read())
+        let slot = &raw mut slot;
+        // SAFETY: `slot` is live and initialized, and dropped only here.
+        unsafe { ManuallyDrop::drop(&mut *slot) };
+        (0..size_of::<T>())
+            // SAFETY: in bounds of `slot`, and the drop initialized every byte.
+            .map(|i| unsafe { slot.cast::<u8>().add(i).read() })
+            .collect()
     }
 
     #[test]
-    fn drop_wipes_every_byte_of_the_cipher_state() {
-        for (before, after) in [
-            bytes_around_drop(ring_backend::cipher(&KEY).unwrap()),
-            bytes_around_drop(rustcrypto_backend::cipher(&KEY).unwrap()),
+    fn drop_overwrites_every_byte() {
+        assert_eq!(bytes_after_drop([0xAAu8; 64]), [0; 64]);
+        // Padding included: 7 of these 16 bytes belong to no field.
+        assert_eq!(bytes_after_drop((0xAAu8, u64::MAX)), [0; 16]);
+    }
+
+    #[test]
+    fn drop_wipes_both_cipher_states() {
+        for left in [
+            bytes_after_drop(ring_backend::cipher(&KEY).unwrap()),
+            bytes_after_drop(rustcrypto_backend::cipher(&KEY).unwrap()),
         ] {
-            assert!(before.iter().any(|&b| b != 0), "state was never written");
-            assert!(after.iter().all(|&b| b == 0), "state survived the drop");
+            assert!(left.iter().all(|&b| b == 0), "state survived the drop");
         }
     }
 
