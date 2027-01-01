@@ -145,7 +145,7 @@ on every call; a `TenantKeyring` from `Keyring::for_tenant` derives it once. Mov
 reads to `TenantKeyring` took a 64 B encrypted L1 hit in cachekit-rs from 34,178 to 5,124
 instructions (−85%, [cachekit-rs#185]). `PreparedKey` does the same for AES key setup, which
 `encrypt_aes_gcm` and `decrypt_aes_gcm` repeat on every call: −51% on a 64 B encrypt or decrypt
-([#PRNUM]). Return what a pass already found: `msgpack_document_len`
+([#160]). Return what a pass already found: `msgpack_document_len`
 ([#120]) hands a reader the length the structural walk computed, so rejecting trailing bytes takes
 one walk instead of two.
 
@@ -189,5 +189,5 @@ change. [#131] changed `store` and [#132] `retrieve`. [#144] says wasm32 was not
 [#131]: https://github.com/cachekit-io/cachekit-core/pull/131
 [#132]: https://github.com/cachekit-io/cachekit-core/pull/132
 [#144]: https://github.com/cachekit-io/cachekit-core/pull/144
-[#PRNUM]: https://github.com/cachekit-io/cachekit-core/pull/PRNUM
+[#160]: https://github.com/cachekit-io/cachekit-core/pull/160
 [cachekit-rs#185]: https://github.com/cachekit-io/cachekit-rs/pull/185
