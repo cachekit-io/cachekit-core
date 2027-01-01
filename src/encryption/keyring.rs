@@ -338,17 +338,14 @@ impl Keyring {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn for_tenant(self, tenant_id: &str) -> Result<TenantKeyring, EncryptionError> {
-        let entries = self
+        let keys = self
             .entries()
             .map(|master| {
                 let key = Zeroizing::new(derive_encryption_key(master, tenant_id)?);
-                Ok(TenantKey {
-                    prepared: PreparedKey::new(key.as_slice())?,
-                    fingerprint: key_fingerprint(key.as_slice()),
-                })
+                PreparedKey::new(key.as_slice())
             })
-            .collect::<Result<_, EncryptionError>>()?;
-        Ok(TenantKeyring { entries })
+            .collect::<Result<_, _>>()?;
+        Ok(TenantKeyring { keys })
         // `self` drops here: ZeroizeOnDrop wipes the master keys.
     }
 }
@@ -365,20 +362,13 @@ impl Keyring {
 /// `AuthenticationFailed`. All key material zeroizes on drop.
 pub struct TenantKeyring {
     /// Attempt order: current key first. Empty only after an explicit `zeroize`.
-    entries: Vec<TenantKey>,
-}
-
-/// One keyring entry: the derived key's cipher state and fingerprint. The derived
-/// key itself is wiped once both exist.
-struct TenantKey {
-    prepared: PreparedKey,
-    fingerprint: [u8; 16],
+    keys: Vec<PreparedKey>,
 }
 
 impl Zeroize for TenantKeyring {
     /// Wipe every key now. The emptied keyring then fails every call.
     fn zeroize(&mut self) {
-        self.entries.clear(); // dropping a PreparedKey wipes it
+        self.keys.clear(); // dropping a PreparedKey wipes it
     }
 }
 
@@ -390,18 +380,18 @@ impl TenantKeyring {
     ///
     /// Byte-identical to [`Keyring::encryption_fingerprints`] for the bound
     /// tenant — same derived keys, same fingerprint construction — but
-    /// infallible and derivation-free: computed once at construction.
+    /// infallible and derivation-free: the keys were derived at construction.
     pub fn encryption_fingerprints(&self) -> Vec<[u8; 16]> {
-        self.entries.iter().map(|entry| entry.fingerprint).collect()
+        self.keys.iter().map(PreparedKey::fingerprint).collect()
     }
 
     fn key(&self, index: usize) -> Result<&PreparedKey, EncryptionError> {
-        self.entries.get(index).map(|entry| &entry.prepared).ok_or(
-            EncryptionError::KeyringIndexOutOfRange {
+        self.keys
+            .get(index)
+            .ok_or(EncryptionError::KeyringIndexOutOfRange {
                 index,
-                count: self.entries.len(),
-            },
-        )
+                count: self.keys.len(),
+            })
     }
 
     /// Encrypt under the current key.
@@ -553,7 +543,7 @@ impl TenantKeyring {
         &self,
         mut attempt: impl FnMut(usize) -> Result<T, EncryptionError>,
     ) -> Result<(T, usize), EncryptionError> {
-        for index in 0..self.entries.len() {
+        for index in 0..self.keys.len() {
             match attempt(index) {
                 Ok(value) => return Ok((value, index)),
                 Err(EncryptionError::AuthenticationFailed) => continue,
@@ -973,7 +963,7 @@ mod tests {
             .for_tenant(TENANT)
             .unwrap();
         ring.zeroize();
-        assert!(ring.entries.is_empty());
+        assert!(ring.keys.is_empty());
         let encryptor = ZeroKnowledgeEncryptor::new().unwrap();
         assert!(matches!(
             ring.encrypt(&encryptor, b"x", AAD),

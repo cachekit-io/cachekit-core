@@ -11,6 +11,7 @@ use std::mem::MaybeUninit;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::core::EncryptionError;
+use super::key_derivation::key_fingerprint;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use ring_backend as backend;
@@ -30,6 +31,9 @@ pub(super) const TAG_LEN: usize = 16;
 pub const CIPHERTEXT_OVERHEAD: usize = NONCE_LEN + TAG_LEN;
 
 /// Native: `ring`, hardware-accelerated.
+///
+/// Inlined, because a `Cipher` is over 500 bytes: returning one from a real call
+/// costs the `&[u8]` methods an extra copy each time.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod ring_backend {
     use super::{EncryptionError, NONCE_LEN, TAG_LEN};
@@ -37,14 +41,16 @@ pub(super) mod ring_backend {
 
     pub(crate) type Cipher = LessSafeKey;
 
+    #[inline(always)]
     pub(crate) fn cipher(key: &[u8]) -> Result<Cipher, EncryptionError> {
         // ring rejects a key only for its length.
-        UnboundKey::new(&AES_256_GCM, key)
-            .map(LessSafeKey::new)
-            .map_err(|_| EncryptionError::InvalidKeyLength(key.len()))
+        let key = UnboundKey::new(&AES_256_GCM, key)
+            .map_err(|_| EncryptionError::InvalidKeyLength(key.len()))?;
+        Ok(LessSafeKey::new(key))
     }
 
     /// Encrypt `in_out` in place and return its authentication tag.
+    #[inline(always)]
     pub(crate) fn seal(
         cipher: &Cipher,
         nonce: &[u8; NONCE_LEN],
@@ -66,6 +72,7 @@ pub(super) mod ring_backend {
     }
 
     /// Authenticate and decrypt `in_out` in place.
+    #[inline(always)]
     pub(crate) fn open(
         cipher: &Cipher,
         nonce: &[u8; NONCE_LEN],
@@ -140,7 +147,7 @@ pub(super) mod rustcrypto_backend {
 /// # Key material
 ///
 /// The state is as sensitive as the key: AES-256's first two round keys *are* the
-/// key. It lives in one heap allocation, so moving a `PreparedKey` copies no key
+/// key. It lives in one heap allocation, with the key itself, so moving a `PreparedKey` copies no key
 /// material, and every byte of that allocation is overwritten with zeros on drop.
 /// Building the state passes it through the stack, and those copies are not wiped;
 /// the `&[u8]` calls leave the same copies on every call. There is no `Clone`, no
@@ -165,7 +172,14 @@ pub(super) mod rustcrypto_backend {
 /// assert_eq!(encryptor.decrypt_prepared(&ciphertext, &key, b"aad")?, b"cached value");
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub struct PreparedKey(Box<WipedOnDrop<backend::Cipher>>);
+pub struct PreparedKey(Box<WipedOnDrop<KeyState>>);
+
+struct KeyState {
+    cipher: backend::Cipher,
+    /// Kept for [`PreparedKey::fingerprint`], and here so that it is wiped with the
+    /// state and never copied by a move.
+    key: [u8; 32],
+}
 
 impl PreparedKey {
     /// Build the cipher state for a 32-byte key. The caller still owns, and should
@@ -175,11 +189,19 @@ impl PreparedKey {
     ///
     /// [`EncryptionError::InvalidKeyLength`] if `key` is not 32 bytes.
     pub fn new(key: &[u8]) -> Result<Self, EncryptionError> {
-        Ok(Self(Box::new(WipedOnDrop::new(backend::cipher(key)?))))
+        let cipher = backend::cipher(key)?;
+        let key = key
+            .try_into()
+            .map_err(|_| EncryptionError::InvalidKeyLength(key.len()))?;
+        Ok(Self(Box::new(WipedOnDrop::new(KeyState { cipher, key }))))
     }
 
     pub(super) fn cipher(&self) -> &backend::Cipher {
-        self.0.get()
+        &self.0.get().cipher
+    }
+
+    pub(super) fn fingerprint(&self) -> [u8; 16] {
+        key_fingerprint(&self.0.get().key)
     }
 }
 
