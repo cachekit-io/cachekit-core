@@ -19,22 +19,10 @@
 //! This provides 2^64 unique encryptor instances, each with 2^32 encryptions,
 //! for a total of 2^96 unique nonces - far exceeding any practical usage.
 
-// Native: ring for AES-256-GCM (hardware-accelerated, requires clang)
-#[cfg(not(target_arch = "wasm32"))]
-use ring::{
-    aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM},
-    rand::{SecureRandom, SystemRandom},
-};
+use super::prepared_key::{backend, PreparedKey, CIPHERTEXT_OVERHEAD, NONCE_LEN, TAG_LEN};
 
-// wasm32: RustCrypto aes-gcm (pure Rust, compiles on wasm32-unknown-unknown).
-// The seal helper also compiles under native tests so they can check it against ring.
-#[cfg(target_arch = "wasm32")]
-use aes_gcm::aead::{Aead, Payload};
-#[cfg(any(target_arch = "wasm32", test))]
-use aes_gcm::{
-    aead::{AeadInPlace, KeyInit},
-    Aes256Gcm, Nonce as AesGcmNonce,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use ring::rand::{SecureRandom, SystemRandom};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -326,6 +314,9 @@ impl ZeroKnowledgeEncryptor {
 
     /// Encrypt data using AES-256-GCM with authenticated additional data
     ///
+    /// Builds the cipher state from `key` on every call. With a key that outlives
+    /// the call, use [`encrypt_prepared`](Self::encrypt_prepared).
+    ///
     /// # Arguments
     /// * `plaintext` - Data to encrypt
     /// * `key` - 256-bit encryption key
@@ -333,46 +324,19 @@ impl ZeroKnowledgeEncryptor {
     ///
     /// # Returns
     /// Encrypted data in format: `[nonce(12)][ciphertext+auth_tag]`
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn encrypt_aes_gcm(
         &self,
         plaintext: &[u8],
         key: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        // Validate key length
-        if key.len() != 32 {
-            return Err(EncryptionError::InvalidKeyLength(key.len()));
-        }
-
-        // Create AES-256-GCM key
-        let unbound_key = UnboundKey::new(&AES_256_GCM, key)
-            .map_err(|_| EncryptionError::EncryptionFailed("Invalid key".into()))?;
-        let aead_key = LessSafeKey::new(unbound_key);
-
-        // Generate provably unique nonce using counter-based approach
-        let nonce_bytes = self.generate_nonce()?;
-        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-
-        // Build the output in one buffer sized for [nonce(12)][ciphertext][tag(16)]
-        // and seal the plaintext in place after the nonce: one allocation, one copy.
-        // seal_in_place_append_tag seals the whole buffer, so the nonce prefix could
-        // not share it, and growing a separate exact-size Vec by the tag reallocates.
-        let mut result = Vec::with_capacity(12 + plaintext.len() + 16);
-        result.extend_from_slice(&nonce_bytes);
-        result.extend_from_slice(plaintext);
-
-        let tag = aead_key
-            .seal_in_place_separate_tag(nonce, Aad::from(aad), &mut result[12..])
-            .map_err(|e| {
-                EncryptionError::EncryptionFailed(format!("AES-GCM encryption failed: {:?}", e))
-            })?;
-        result.extend_from_slice(tag.as_ref());
-
-        Ok(result)
+        self.seal(&backend::cipher(key)?, plaintext, aad)
     }
 
     /// Decrypt data using AES-256-GCM with authenticated additional data
+    ///
+    /// Builds the cipher state from `key` on every call. With a key that outlives
+    /// the call, use [`decrypt_prepared`](Self::decrypt_prepared).
     ///
     /// # Arguments
     /// * `ciphertext` - Encrypted data in format `[nonce(12)][ciphertext+auth_tag]`
@@ -381,54 +345,160 @@ impl ZeroKnowledgeEncryptor {
     ///
     /// # Returns
     /// Decrypted plaintext data
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn decrypt_aes_gcm(
         &self,
         ciphertext: &[u8],
         key: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        // Validate key length
-        if key.len() != 32 {
-            return Err(EncryptionError::InvalidKeyLength(key.len()));
+        open(&backend::cipher(key)?, ciphertext, aad)
+    }
+
+    /// [`encrypt_aes_gcm`](Self::encrypt_aes_gcm) under a key whose cipher state
+    /// is already built.
+    ///
+    /// Same nonce sequence and output format: `[nonce(12)][ciphertext][tag(16)]`.
+    ///
+    /// # Errors
+    ///
+    /// [`EncryptionError::NonceCounterExhausted`] after 2^32 - 1 encryptions with
+    /// this encryptor.
+    pub fn encrypt_prepared(
+        &self,
+        plaintext: &[u8],
+        key: &PreparedKey,
+        aad: &[u8],
+    ) -> Result<Vec<u8>, EncryptionError> {
+        self.seal(key.cipher(), plaintext, aad)
+    }
+
+    /// [`decrypt_aes_gcm`](Self::decrypt_aes_gcm) under a key whose cipher state
+    /// is already built.
+    ///
+    /// # Errors
+    ///
+    /// - [`EncryptionError::InvalidCiphertext`] if `ciphertext` is shorter than
+    ///   [`CIPHERTEXT_OVERHEAD`].
+    /// - [`EncryptionError::AuthenticationFailed`] for a wrong key, wrong `aad` or
+    ///   altered ciphertext.
+    pub fn decrypt_prepared(
+        &self,
+        ciphertext: &[u8],
+        key: &PreparedKey,
+        aad: &[u8],
+    ) -> Result<Vec<u8>, EncryptionError> {
+        open(key.cipher(), ciphertext, aad)
+    }
+
+    /// [`encrypt_prepared`](Self::encrypt_prepared) into a buffer the caller owns,
+    /// so the result needs no second allocation or copy.
+    ///
+    /// `out` must be exactly `plaintext.len() + CIPHERTEXT_OVERHEAD` bytes, and is
+    /// overwritten with `[nonce(12)][ciphertext][tag(16)]`.
+    ///
+    /// # Errors
+    ///
+    /// - [`EncryptionError::EncryptionFailed`] if `out` has the wrong length. It is
+    ///   checked first, so no nonce is spent and `out` is untouched.
+    /// - [`EncryptionError::NonceCounterExhausted`] after 2^32 - 1 encryptions with
+    ///   this encryptor.
+    ///
+    /// # Examples
+    ///
+    /// Writing a frame's header and its ciphertext into one allocation:
+    ///
+    /// ```
+    /// use cachekit_core::{PreparedKey, ZeroKnowledgeEncryptor, CIPHERTEXT_OVERHEAD};
+    ///
+    /// let encryptor = ZeroKnowledgeEncryptor::new()?;
+    /// let key = PreparedKey::new(&[0x42; 32])?; // a derived tenant key
+    /// let (header, plaintext) = (b"HDR1", b"cached value");
+    ///
+    /// let mut frame = vec![0; header.len() + plaintext.len() + CIPHERTEXT_OVERHEAD];
+    /// let (head, body) = frame.split_at_mut(header.len());
+    /// head.copy_from_slice(header);
+    /// encryptor.encrypt_into(plaintext, &key, b"aad", body)?;
+    ///
+    /// let mut out = vec![0; plaintext.len()];
+    /// encryptor.decrypt_into(&frame[header.len()..], &key, b"aad", &mut out)?;
+    /// assert_eq!(out, plaintext);
+    /// # Ok::<(), cachekit_core::EncryptionError>(())
+    /// ```
+    pub fn encrypt_into(
+        &self,
+        plaintext: &[u8],
+        key: &PreparedKey,
+        aad: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), EncryptionError> {
+        let expected = plaintext.len() + CIPHERTEXT_OVERHEAD;
+        if out.len() != expected {
+            return Err(EncryptionError::EncryptionFailed(format!(
+                "output buffer must be {expected} bytes, got {}",
+                out.len()
+            )));
         }
+        let nonce = self.generate_nonce()?;
 
-        // Validate minimum ciphertext length (nonce + tag minimum)
-        if ciphertext.len() < 12 + 16 {
-            return Err(EncryptionError::InvalidCiphertext(
-                "Ciphertext too short".into(),
-            ));
+        let (nonce_out, rest) = out.split_at_mut(NONCE_LEN);
+        let (body, tag_out) = rest.split_at_mut(plaintext.len());
+        nonce_out.copy_from_slice(&nonce);
+        body.copy_from_slice(plaintext);
+        tag_out.copy_from_slice(&backend::seal(key.cipher(), &nonce, aad, body)?);
+        Ok(())
+    }
+
+    /// [`decrypt_prepared`](Self::decrypt_prepared) into a buffer the caller owns,
+    /// so the result needs no second allocation or copy.
+    ///
+    /// `out` must be exactly `ciphertext.len() - CIPHERTEXT_OVERHEAD` bytes. If
+    /// authentication fails, `out` is filled with zeros, so it never exposes
+    /// unauthenticated plaintext.
+    ///
+    /// # Errors
+    ///
+    /// - [`EncryptionError::InvalidCiphertext`] if `ciphertext` is shorter than
+    ///   [`CIPHERTEXT_OVERHEAD`].
+    /// - [`EncryptionError::DecryptionFailed`] if `out` has the wrong length; `out`
+    ///   is untouched. This is a caller bug, not a wrong key.
+    /// - [`EncryptionError::AuthenticationFailed`] for a wrong key, wrong `aad` or
+    ///   altered ciphertext.
+    pub fn decrypt_into(
+        &self,
+        ciphertext: &[u8],
+        key: &PreparedKey,
+        aad: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), EncryptionError> {
+        let (nonce, body, tag) = split_ciphertext(ciphertext)?;
+        if out.len() != body.len() {
+            return Err(EncryptionError::DecryptionFailed(format!(
+                "output buffer must be {} bytes, got {}",
+                body.len(),
+                out.len()
+            )));
         }
+        out.copy_from_slice(body);
+        // Zeroed here rather than left to the backend: what a failed in-place open
+        // leaves in the buffer is unspecified.
+        backend::open(key.cipher(), nonce, aad, tag, out).inspect_err(|_| out.fill(0))
+    }
 
-        // Extract nonce and encrypted data
-        let nonce_bytes: [u8; 12] = ciphertext[..12]
-            .try_into()
-            .map_err(|_| EncryptionError::InvalidNonceLength(ciphertext.len().min(12)))?;
-        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-
-        let encrypted_data = &ciphertext[12..];
-
-        // Create AES-256-GCM key
-        let unbound_key = UnboundKey::new(&AES_256_GCM, key)
-            .map_err(|_| EncryptionError::DecryptionFailed("Invalid key".into()))?;
-        let aead_key = LessSafeKey::new(unbound_key);
-
-        // Prepare data for in-place decryption
-        let mut plaintext = Vec::from(encrypted_data);
-
-        // Decrypt in-place with authentication verification
-        let decrypted_len = aead_key
-            .open_in_place(nonce, Aad::from(aad), &mut plaintext)
-            .map_err(|_e| {
-                // Authentication tag verification failed
-                EncryptionError::AuthenticationFailed
-            })?
-            .len();
-
-        // Truncate to actual plaintext length (removes auth tag)
-        plaintext.truncate(decrypted_len);
-
-        Ok(plaintext)
+    /// Seal into a new `[nonce(12)][ciphertext][tag(16)]` buffer: one allocation,
+    /// one plaintext copy, no zero-fill.
+    fn seal(
+        &self,
+        cipher: &backend::Cipher,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, EncryptionError> {
+        let nonce = self.generate_nonce()?;
+        let mut result = Vec::with_capacity(plaintext.len() + CIPHERTEXT_OVERHEAD);
+        result.extend_from_slice(&nonce);
+        result.extend_from_slice(plaintext);
+        let tag = backend::seal(cipher, &nonce, aad, &mut result[NONCE_LEN..])?;
+        result.extend_from_slice(&tag);
+        Ok(result)
     }
 
     /// Generate a secure random key for testing purposes
@@ -440,100 +510,31 @@ impl ZeroKnowledgeEncryptor {
             .map_err(|_| EncryptionError::RngFailure)?;
         Ok(key)
     }
-
-    /// Encrypt data using AES-256-GCM with authenticated additional data (wasm32)
-    ///
-    /// Uses RustCrypto's `aes-gcm` crate (pure Rust, compiles on wasm32-unknown-unknown).
-    /// Produces identical wire format to the native `ring` path:
-    /// `[nonce(12)][ciphertext][auth_tag(16)]`
-    #[cfg(target_arch = "wasm32")]
-    pub fn encrypt_aes_gcm(
-        &self,
-        plaintext: &[u8],
-        key: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, EncryptionError> {
-        if key.len() != 32 {
-            return Err(EncryptionError::InvalidKeyLength(key.len()));
-        }
-
-        let nonce_bytes = self.generate_nonce()?;
-
-        seal_aes_gcm_rustcrypto(key, &nonce_bytes, plaintext, aad)
-    }
-
-    /// Decrypt data using AES-256-GCM with authenticated additional data (wasm32)
-    ///
-    /// Uses RustCrypto's `aes-gcm` crate (pure Rust, compiles on wasm32-unknown-unknown).
-    /// Expects identical wire format to the native `ring` path:
-    /// `[nonce(12)][ciphertext][auth_tag(16)]`
-    #[cfg(target_arch = "wasm32")]
-    pub fn decrypt_aes_gcm(
-        &self,
-        ciphertext: &[u8],
-        key: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, EncryptionError> {
-        if key.len() != 32 {
-            return Err(EncryptionError::InvalidKeyLength(key.len()));
-        }
-
-        // Minimum: nonce(12) + tag(16)
-        if ciphertext.len() < 12 + 16 {
-            return Err(EncryptionError::InvalidCiphertext(
-                "Ciphertext too short".into(),
-            ));
-        }
-
-        let nonce_bytes = &ciphertext[..12];
-        let encrypted_data = &ciphertext[12..]; // ciphertext + tag
-
-        let cipher = Aes256Gcm::new_from_slice(key)
-            .map_err(|e| EncryptionError::DecryptionFailed(format!("key error: {e}")))?;
-
-        let nonce = AesGcmNonce::from_slice(nonce_bytes);
-
-        // decrypt() verifies auth tag and returns plaintext
-        let plaintext = cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: encrypted_data,
-                    aad,
-                },
-            )
-            .map_err(|_| EncryptionError::AuthenticationFailed)?;
-
-        Ok(plaintext)
-    }
 }
 
-/// Seal `plaintext` with RustCrypto AES-256-GCM into `[nonce(12)][ciphertext][tag(16)]`.
-///
-/// The wasm32 `encrypt_aes_gcm` body. It builds the output in one buffer and seals in
-/// place after the nonce: one allocation, one plaintext copy. `Aead::encrypt` would
-/// allocate its own `ciphertext || tag` buffer that then had to be copied behind the
-/// nonce. Compiled under native tests too, which check its bytes against ring.
-#[cfg(any(target_arch = "wasm32", test))]
-fn seal_aes_gcm_rustcrypto(
-    key: &[u8],
-    nonce_bytes: &[u8; 12],
-    plaintext: &[u8],
+/// Open `[nonce(12)][ciphertext][tag(16)]` into a new buffer.
+fn open(
+    cipher: &backend::Cipher,
+    ciphertext: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, EncryptionError> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| EncryptionError::EncryptionFailed(format!("key error: {e}")))?;
+    let (nonce, body, tag) = split_ciphertext(ciphertext)?;
+    let mut plaintext = body.to_vec();
+    backend::open(cipher, nonce, aad, tag, &mut plaintext)?;
+    Ok(plaintext)
+}
 
-    let mut result = Vec::with_capacity(12 + plaintext.len() + 16);
-    result.extend_from_slice(nonce_bytes);
-    result.extend_from_slice(plaintext);
+/// A ciphertext's nonce, encrypted body and authentication tag.
+type CiphertextParts<'a> = (&'a [u8; NONCE_LEN], &'a [u8], &'a [u8; TAG_LEN]);
 
-    let tag = cipher
-        .encrypt_in_place_detached(AesGcmNonce::from_slice(nonce_bytes), aad, &mut result[12..])
-        .map_err(|e| EncryptionError::EncryptionFailed(format!("AES-GCM encrypt failed: {e}")))?;
-    result.extend_from_slice(&tag);
-
-    Ok(result)
+fn split_ciphertext(ciphertext: &[u8]) -> Result<CiphertextParts<'_>, EncryptionError> {
+    ciphertext
+        .split_first_chunk()
+        .and_then(|(nonce, rest)| {
+            let (body, tag) = rest.split_last_chunk()?;
+            Some((nonce, body, tag))
+        })
+        .ok_or_else(|| EncryptionError::InvalidCiphertext("Ciphertext too short".into()))
 }
 
 // Note: Default is intentionally NOT implemented.
@@ -557,36 +558,6 @@ mod tests {
 
         #[cfg(target_arch = "aarch64")]
         assert_eq!(reported, std::arch::is_aarch64_feature_detected!("aes"));
-    }
-
-    // The wasm32 encrypt body, run natively: byte-identical to ring's AES-256-GCM.
-    #[test]
-    fn test_rustcrypto_seal_matches_ring() {
-        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
-        let nonce_bytes: [u8; 12] = std::array::from_fn(|i| 0xA0 + i as u8);
-        let aad = b"cachekit:v3:tenant:ns";
-        let ring_key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap());
-
-        for len in [0usize, 1, 15, 16, 17, 1024, 65536] {
-            let plaintext: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
-
-            let out = seal_aes_gcm_rustcrypto(&key, &nonce_bytes, &plaintext, aad).unwrap();
-            assert_eq!(out.len(), 12 + len + 16, "len {len}");
-
-            let mut expected = nonce_bytes.to_vec();
-            let mut sealed = plaintext.clone();
-            let tag = ring_key
-                .seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce_bytes),
-                    Aad::from(aad),
-                    &mut sealed,
-                )
-                .unwrap();
-            expected.extend_from_slice(&sealed);
-            expected.extend_from_slice(tag.as_ref());
-
-            assert_eq!(out, expected, "len {len}");
-        }
     }
 
     #[test]

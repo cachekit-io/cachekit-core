@@ -16,15 +16,16 @@
 //! entries included, so SDK bindings can keep every keyring key behind the
 //! native boundary.
 //!
-//! For steady-state decryption, bind the keyring to its tenant with
+//! For steady-state use, bind the keyring to its tenant with
 //! [`Keyring::for_tenant`]: per-tenant key derivation runs exactly once, at
-//! construction, and the resulting [`TenantKeyring`] decrypts with no
-//! per-attempt HKDF and no master keys left resident.
+//! construction, and the resulting [`TenantKeyring`] encrypts and decrypts with
+//! no HKDF or AES key setup per call and no master keys left resident.
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::core::{EncryptionError, ZeroKnowledgeEncryptor};
 use super::key_derivation::{derive_domain_key, key_fingerprint};
+use super::prepared_key::PreparedKey;
 use super::KeyDomain;
 
 /// Maximum number of decrypt-only keys a keyring accepts.
@@ -294,12 +295,13 @@ impl Keyring {
     /// Bind this keyring to one tenant, deriving every per-tenant encryption
     /// key exactly once and consuming the master keys.
     ///
-    /// This is the steady-state decrypt surface: [`Keyring::decrypt`] re-runs
+    /// This is the steady-state surface: [`Keyring::decrypt`] re-runs
     /// HKDF per attempt on every call, so a client that decrypts through the
     /// keyring pays a fresh derivation on every read — L1 hits included, since
     /// L1 stores ciphertext. `for_tenant` moves that cost to construction: the
     /// returned [`TenantKeyring`] holds only the ≤ 1 + [`MAX_DECRYPT_ONLY_KEYS`]
-    /// derived per-tenant keys and performs **no** HKDF on decrypt.
+    /// derived per-tenant keys, as [`PreparedKey`]s, and performs **no** HKDF and
+    /// no AES key setup per call.
     ///
     /// Consuming `self` drops the keyring, zeroizing all master-key material —
     /// after construction only derived per-tenant keys remain resident. One
@@ -336,36 +338,51 @@ impl Keyring {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn for_tenant(self, tenant_id: &str) -> Result<TenantKeyring, EncryptionError> {
-        let mut keys: Vec<[u8; 32]> = Vec::with_capacity(self.entry_count());
-        for master in self.entries() {
-            match derive_encryption_key(master, tenant_id) {
-                Ok(key) => keys.push(key),
-                Err(err) => {
-                    // Wipe any keys already derived before surfacing the error.
-                    keys.zeroize();
-                    return Err(err);
-                }
-            }
-        }
-        Ok(TenantKeyring { keys })
+        let entries = self
+            .entries()
+            .map(|master| {
+                let key = Zeroizing::new(derive_encryption_key(master, tenant_id)?);
+                Ok(TenantKey {
+                    prepared: PreparedKey::new(key.as_slice())?,
+                    fingerprint: key_fingerprint(key.as_slice()),
+                })
+            })
+            .collect::<Result<_, EncryptionError>>()?;
+        Ok(TenantKeyring { entries })
         // `self` drops here: ZeroizeOnDrop wipes the master keys.
     }
 }
 
 /// A keyring bound to one tenant: derived per-tenant encryption keys only.
 ///
-/// Built by [`Keyring::for_tenant`]. Holds the HKDF-derived per-tenant
-/// encryption key for each keyring entry, in attempt order (current key
-/// first) — no master-key material. Decrypt semantics are byte-identical to
-/// the unbound [`Keyring`]: same attempt order, identical AAD per attempt,
-/// only [`EncryptionError::AuthenticationFailed`] advances, structural errors
-/// terminal, exhaustion = plain `AuthenticationFailed`. All derived keys
-/// zeroize on drop.
-#[derive(Zeroize, ZeroizeOnDrop)]
+/// Built by [`Keyring::for_tenant`]. Holds one [`PreparedKey`] per keyring entry,
+/// in attempt order (current key first), and no master-key material, so neither
+/// encrypt nor decrypt runs HKDF or AES key setup. Writes use the current key
+/// only: the decrypt-only entries cannot encrypt through this type. Decrypt
+/// semantics are byte-identical to the unbound [`Keyring`]: same attempt order,
+/// identical AAD per attempt, only [`EncryptionError::AuthenticationFailed`]
+/// advances, structural errors terminal, exhaustion = plain
+/// `AuthenticationFailed`. All key material zeroizes on drop.
 pub struct TenantKeyring {
-    /// Derived per-tenant encryption keys in attempt order (current first).
-    keys: Vec<[u8; 32]>,
+    /// Attempt order: current key first. Empty only after an explicit `zeroize`.
+    entries: Vec<TenantKey>,
 }
+
+/// One keyring entry: the derived key's cipher state and fingerprint. The derived
+/// key itself is wiped once both exist.
+struct TenantKey {
+    prepared: PreparedKey,
+    fingerprint: [u8; 16],
+}
+
+impl Zeroize for TenantKeyring {
+    /// Wipe every key now. The emptied keyring then fails every call.
+    fn zeroize(&mut self) {
+        self.entries.clear(); // dropping a PreparedKey wipes it
+    }
+}
+
+impl ZeroizeOnDrop for TenantKeyring {}
 
 impl TenantKeyring {
     /// Per-entry fingerprints of the derived per-tenant encryption keys, in
@@ -373,9 +390,61 @@ impl TenantKeyring {
     ///
     /// Byte-identical to [`Keyring::encryption_fingerprints`] for the bound
     /// tenant — same derived keys, same fingerprint construction — but
-    /// infallible and derivation-free: the keys were derived at construction.
+    /// infallible and derivation-free: computed once at construction.
     pub fn encryption_fingerprints(&self) -> Vec<[u8; 16]> {
-        self.keys.iter().map(|key| key_fingerprint(key)).collect()
+        self.entries.iter().map(|entry| entry.fingerprint).collect()
+    }
+
+    fn key(&self, index: usize) -> Result<&PreparedKey, EncryptionError> {
+        self.entries.get(index).map(|entry| &entry.prepared).ok_or(
+            EncryptionError::KeyringIndexOutOfRange {
+                index,
+                count: self.entries.len(),
+            },
+        )
+    }
+
+    /// Encrypt under the current key.
+    ///
+    /// Output is the same `[nonce(12)][ciphertext][tag(16)]` as
+    /// [`ZeroKnowledgeEncryptor::encrypt_aes_gcm`] under the tenant's derived key,
+    /// so a client that writes through its keyring derives that key once, not twice.
+    ///
+    /// # Errors
+    ///
+    /// [`EncryptionError::NonceCounterExhausted`] after 2^32 - 1 encryptions with
+    /// `encryptor`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cachekit_core::{Keyring, ZeroKnowledgeEncryptor};
+    ///
+    /// let encryptor = ZeroKnowledgeEncryptor::new()?;
+    /// let ring = Keyring::new(&[0x22; 32], &[])?.for_tenant("tenant-123")?;
+    /// let ciphertext = ring.encrypt(&encryptor, b"cached value", b"aad")?;
+    /// assert_eq!(ring.decrypt(&encryptor, &ciphertext, b"aad")?, b"cached value");
+    /// # Ok::<(), cachekit_core::EncryptionError>(())
+    /// ```
+    pub fn encrypt(
+        &self,
+        encryptor: &ZeroKnowledgeEncryptor,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, EncryptionError> {
+        encryptor.encrypt_prepared(plaintext, self.key(0)?, aad)
+    }
+
+    /// [`encrypt`](Self::encrypt) into a buffer the caller owns. Buffer length and
+    /// errors as for [`ZeroKnowledgeEncryptor::encrypt_into`].
+    pub fn encrypt_into(
+        &self,
+        encryptor: &ZeroKnowledgeEncryptor,
+        plaintext: &[u8],
+        aad: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), EncryptionError> {
+        encryptor.encrypt_into(plaintext, self.key(0)?, aad, out)
     }
 
     /// Decrypt with a specific keyring entry (0 = current key).
@@ -398,14 +467,21 @@ impl TenantKeyring {
         ciphertext: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        let key = self
-            .keys
-            .get(index)
-            .ok_or(EncryptionError::KeyringIndexOutOfRange {
-                index,
-                count: self.keys.len(),
-            })?;
-        encryptor.decrypt_aes_gcm(ciphertext, key, aad)
+        encryptor.decrypt_prepared(ciphertext, self.key(index)?, aad)
+    }
+
+    /// [`decrypt_at`](Self::decrypt_at) into a buffer the caller owns. Buffer
+    /// length, and what `out` holds on failure, as for
+    /// [`ZeroKnowledgeEncryptor::decrypt_into`].
+    pub fn decrypt_at_into(
+        &self,
+        index: usize,
+        encryptor: &ZeroKnowledgeEncryptor,
+        ciphertext: &[u8],
+        aad: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), EncryptionError> {
+        encryptor.decrypt_into(ciphertext, self.key(index)?, aad, out)
     }
 
     /// Decrypt by sequential attempts against the derived ring: current key
@@ -451,9 +527,35 @@ impl TenantKeyring {
         ciphertext: &[u8],
         aad: &[u8],
     ) -> Result<(Vec<u8>, usize), EncryptionError> {
-        for index in 0..self.keys.len() {
-            match self.decrypt_at(index, encryptor, ciphertext, aad) {
-                Ok(plaintext) => return Ok((plaintext, index)),
+        self.first_authenticated(|index| self.decrypt_at(index, encryptor, ciphertext, aad))
+    }
+
+    /// [`decrypt_indexed`](Self::decrypt_indexed) into a buffer the caller owns,
+    /// returning the index of the entry that satisfied the read. Buffer length,
+    /// and what `out` holds on failure, as for
+    /// [`ZeroKnowledgeEncryptor::decrypt_into`].
+    pub fn decrypt_into(
+        &self,
+        encryptor: &ZeroKnowledgeEncryptor,
+        ciphertext: &[u8],
+        aad: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, EncryptionError> {
+        self.first_authenticated(|index| {
+            self.decrypt_at_into(index, encryptor, ciphertext, aad, out)
+        })
+        .map(|((), index)| index)
+    }
+
+    /// Run `attempt` on each entry in order until one authenticates. Any error
+    /// but `AuthenticationFailed` is terminal.
+    fn first_authenticated<T>(
+        &self,
+        mut attempt: impl FnMut(usize) -> Result<T, EncryptionError>,
+    ) -> Result<(T, usize), EncryptionError> {
+        for index in 0..self.entries.len() {
+            match attempt(index) {
+                Ok(value) => return Ok((value, index)),
                 Err(EncryptionError::AuthenticationFailed) => continue,
                 Err(err) => return Err(err),
             }
@@ -863,16 +965,20 @@ mod tests {
 
     #[test]
     fn test_tenant_keyring_derived_keys_zeroize() {
-        // AC: the derived ring is ZeroizeOnDrop. Vec::zeroize wipes every
-        // element then clears the vec, so the observable post-condition of the
-        // explicit zeroize() covering the field is an emptied ring; the
-        // compile-time bound below proves the drop guarantee itself.
+        // AC: the derived ring is ZeroizeOnDrop. zeroize() drops every entry, and
+        // PreparedKey's own test proves that drop wipes the key bytes; an emptied
+        // ring must then refuse to encrypt.
         let mut ring = Keyring::new(&K2, &[&K1])
             .unwrap()
             .for_tenant(TENANT)
             .unwrap();
         ring.zeroize();
-        assert!(ring.keys.is_empty());
+        assert!(ring.entries.is_empty());
+        let encryptor = ZeroKnowledgeEncryptor::new().unwrap();
+        assert!(matches!(
+            ring.encrypt(&encryptor, b"x", AAD),
+            Err(EncryptionError::KeyringIndexOutOfRange { index: 0, count: 0 })
+        ));
 
         fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<TenantKeyring>();
