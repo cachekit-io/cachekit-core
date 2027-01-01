@@ -62,6 +62,10 @@
 //! }
 //! ```
 //!
+//! These calls set up AES from the key every time. For a key that outlives one call,
+//! build a `PreparedKey` once and use `encrypt_prepared` and
+//! `decrypt_prepared`, or `encrypt_into` and `decrypt_into` to write into your own buffer.
+//!
 //! ## Security Properties
 //!
 //! - **AES-256-GCM**: Authenticated encryption via `ring` on native, `aes-gcm` on wasm32

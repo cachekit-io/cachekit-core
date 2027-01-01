@@ -400,6 +400,8 @@ impl ZeroKnowledgeEncryptor {
     ///
     /// - [`EncryptionError::EncryptionFailed`] if `out` has the wrong length. It is
     ///   checked first, so no nonce is spent and `out` is untouched.
+    /// - [`EncryptionError::EncryptionFailed`] if `plaintext` is over AES-GCM's limit
+    ///   of about 64 GiB. Discard `out`: it holds plaintext.
     /// - [`EncryptionError::NonceCounterExhausted`] after 2^32 - 1 encryptions with
     ///   this encryptor.
     ///

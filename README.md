@@ -80,6 +80,26 @@ let decrypted = encryptor.decrypt_aes_gcm(&ciphertext, tenant_key.as_slice(), aa
 assert_eq!(plaintext.as_slice(), decrypted.as_slice());
 ```
 
+`encrypt_aes_gcm` and `decrypt_aes_gcm` set up AES from the key on every call, which is about half
+the work of encrypting 64 bytes. When a key outlives one call, prepare it once. The ciphertext
+format is the same, so either form reads the other's output:
+
+```rust
+use cachekit_core::{PreparedKey, CIPHERTEXT_OVERHEAD};
+
+// Wiped from memory on drop, like the Zeroizing keys above
+let key = PreparedKey::new(tenant_key.as_slice())?;
+let ciphertext = encryptor.encrypt_prepared(plaintext, &key, aad)?;
+let decrypted = encryptor.decrypt_prepared(&ciphertext, &key, aad)?;
+
+// Or write into a buffer you own, sized exactly, to skip an allocation and a copy
+let mut sealed = vec![0; plaintext.len() + CIPHERTEXT_OVERHEAD];
+encryptor.encrypt_into(plaintext, &key, aad, &mut sealed)?;
+```
+
+For master-key rotation, `Keyring::for_tenant` returns a `TenantKeyring` that holds prepared keys: it
+encrypts under the current key and decrypts under the current and previous ones.
+
 > [!IMPORTANT]
 > **Key Management**: Never hardcode keys. Use environment variables or a secrets manager. The `CACHEKIT_MASTER_KEY` environment variable is the recommended approach.
 
@@ -316,7 +336,8 @@ cachekit-core/
 │   │   ├── mod.rs          # Module exports
 │   │   ├── core.rs         # AES-256-GCM implementation
 │   │   ├── key_derivation.rs # HKDF-SHA256 + tenant isolation
-│   │   └── keyring.rs      # Multi-key decrypt keyring (master-key rotation)
+│   │   ├── prepared_key.rs # Key with its AES state built once; ring and aes-gcm backends
+│   │   └── keyring.rs      # Master-key rotation keyring
 │   │
 │   └── ffi/                # (feature = "ffi")
 │       ├── mod.rs          # FFI exports
