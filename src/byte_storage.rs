@@ -98,8 +98,9 @@ pub(crate) const LARGE_PAYLOAD: usize = 64 * 1024;
 /// shows +4% at 144 bytes and +28% at 256.
 ///
 /// 128 is also the most `encode_literal_envelope`'s fixed widths allow (the
-/// `<= 0x80` assert below): a higher threshold needs a wider envelope writer
-/// as well as a size decision, so do not tune it up on corpus figures alone.
+/// `<= 0x80` const assert after that function): a higher threshold needs a
+/// wider envelope writer as well as a size decision, so do not tune it up on
+/// corpus figures alone.
 #[cfg(feature = "compression")]
 const LITERAL_BLOCK_THRESHOLD: usize = 128;
 
@@ -294,12 +295,16 @@ impl StorageEnvelope {
     /// [`ByteStorage::store`] returns, into `out`, which must be exactly
     /// [`encoded_len`](Self::encoded_len) bytes long.
     ///
-    /// For a binding that owns the output memory (a Python `bytes`, say): it
-    /// sizes the buffer with `encoded_len` and writes once, with no
-    /// intermediate `Vec` and no MessagePack dependency of its own. Measure
-    /// before using it for envelopes of 64 KiB and up: removing a
-    /// payload-sized buffer there can make an operation slower under glibc's
-    /// malloc (see `ByteStorage::store`, which therefore does not).
+    /// It writes into memory the caller owns, so a binding needs no
+    /// MessagePack dependency of its own. It is not faster than
+    /// `ByteStorage::store` plus a copy: the slice writer makes one `memcpy`
+    /// call per field, and a zero-filled output buffer costs what the copy
+    /// saved. Measured in cachekit-py, it took more instructions per store at
+    /// most sizes below 32 KiB, saved at most 1.5% at any size, and made no
+    /// end-to-end difference. Measure before using it for envelopes of 64 KiB
+    /// and up: removing a payload-sized buffer there can make an operation
+    /// slower under glibc's malloc (see `ByteStorage::store`, which therefore
+    /// does not).
     ///
     /// # Errors
     ///
@@ -619,7 +624,8 @@ impl ByteStorage {
     /// Returns serialized StorageEnvelope bytes. An input under 128 bytes is
     /// not compressed: it is written as one literals-only LZ4 block, the input
     /// plus 1 or 2 bytes, which is faster than running the compressor and
-    /// costs at most 117 bytes of envelope over it.
+    /// makes the envelope at most 117 bytes larger than the compressor's
+    /// would be.
     #[cfg(all(feature = "compression", feature = "checksum", feature = "messagepack"))]
     pub fn store(&self, data: &[u8], format: Option<String>) -> Result<Vec<u8>, ByteStorageError> {
         // Security: Check input size before processing

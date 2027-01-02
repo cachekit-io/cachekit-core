@@ -5,7 +5,7 @@
       "rustc": "1.98.1",
       "valgrind": "valgrind-3.22.0",
       "budgets": {
-        "decrypt/1024": 5585,
+        "decrypt/1024": 5229,
         "decrypt/64": 2600,
         "decrypt/65536": 235233,
         "encrypt/1024": 5351,
@@ -36,9 +36,9 @@
         "store/40": 533,
         "store/64": 515,
         "store/65536": 772551,
-        "tenant_keyring_decrypt/1024": 5608,
-        "tenant_keyring_decrypt/64": 2623,
-        "tenant_keyring_decrypt/65536": 235224
+        "tenant_keyring_decrypt/1024": 3926,
+        "tenant_keyring_decrypt/64": 1305,
+        "tenant_keyring_decrypt/65536": 233900
       },
       "faults_per_1000_ops": {
         "decrypt/65536": 0,

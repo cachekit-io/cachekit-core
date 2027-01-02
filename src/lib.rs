@@ -62,6 +62,10 @@
 //! }
 //! ```
 //!
+//! These calls set up AES from the key every time. For a key that outlives one call,
+//! build a `PreparedKey` once and use `encrypt_prepared` and
+//! `decrypt_prepared`, or `encrypt_into` and `decrypt_into` to write into your own buffer.
+//!
 //! ## Security Properties
 //!
 //! - **AES-256-GCM**: Authenticated encryption via `ring` on native, `aes-gcm` on wasm32
@@ -93,8 +97,8 @@ pub use msgpack_bounds::{check_msgpack_structure, msgpack_document_len, MsgpackS
 pub mod encryption;
 #[cfg(feature = "encryption")]
 pub use encryption::{
-    derive_domain_key, EncryptionError, KeyDerivationError, KeyDomain, Keyring, TenantKeyring,
-    ZeroKnowledgeEncryptor, MAX_DECRYPT_ONLY_KEYS,
+    derive_domain_key, EncryptionError, KeyDerivationError, KeyDomain, Keyring, PreparedKey,
+    TenantKeyring, ZeroKnowledgeEncryptor, CIPHERTEXT_OVERHEAD, MAX_DECRYPT_ONLY_KEYS,
 };
 
 // C FFI layer (feature-gated)

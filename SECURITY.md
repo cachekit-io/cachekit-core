@@ -50,7 +50,7 @@ This crate protects against:
 - **Data disclosure**: AES-256-GCM encryption (when enabled)
 - **Key compromise isolation**: HKDF domain separation per tenant
 - **Decompression bombs**: Size limits + ratio validation (see [Decompression limits](#decompression-limits))
-- **Memory disclosure**: `zeroize` on drop for key material
+- **Memory disclosure**: `zeroize` on drop for key material (see [Key material in memory](#key-material-in-memory))
 
 This crate does **not** protect against:
 
@@ -59,6 +59,21 @@ This crate does **not** protect against:
 - Compromise of the master key
 - Denial of service via resource exhaustion (partial protection only)
 - Attacks requiring physical access
+
+### Key material in memory
+
+`Keyring` holds master keys, `TenantKeys` derived keys, and `PreparedKey` one derived key with its
+AES-256-GCM state: the round keys, the first two of which are the key itself, and the GHASH key.
+`TenantKeyring` holds `PreparedKey`s and no master key. Each wipes what it holds on drop.
+
+A `PreparedKey` keeps all of it in one heap allocation, so moving one copies no key material, and
+overwrites every byte of that allocation with zeros before freeing it. `ring`'s key type offers no
+wipe of its own, and `aes-gcm` (wasm32) wipes the round keys but not the GHASH key, so the overwrite
+is this crate's. A unit test drops each backend's state in place and checks that every byte is zero.
+
+AES setup passes the state through the stack, and that copy is not wiped. `encrypt_aes_gcm` and
+`decrypt_aes_gcm` set AES up on every call; a `PreparedKey` does it once, when it is built. The caller
+owns the key bytes it passes in and should hold them in `zeroize::Zeroizing`.
 
 ### Decompression limits
 

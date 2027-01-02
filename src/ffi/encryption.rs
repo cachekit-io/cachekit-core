@@ -8,18 +8,8 @@
 //!
 //! All functions are feature-gated with #[cfg(feature = "encryption")]
 
-// AES-256-GCM ciphertext format constants
-// Output format: [nonce(12)][ciphertext][auth_tag(16)]
 #[cfg(feature = "encryption")]
-const NONCE_SIZE: usize = 12;
-#[cfg(feature = "encryption")]
-const TAG_SIZE: usize = 16;
-/// Total overhead added to plaintext: 12-byte nonce + 16-byte authentication tag
-#[cfg(feature = "encryption")]
-const CIPHERTEXT_OVERHEAD: usize = NONCE_SIZE + TAG_SIZE; // 28 bytes
-
-#[cfg(feature = "encryption")]
-use crate::encryption::{derive_domain_key, ZeroKnowledgeEncryptor};
+use crate::encryption::{derive_domain_key, ZeroKnowledgeEncryptor, CIPHERTEXT_OVERHEAD};
 #[cfg(feature = "encryption")]
 use crate::ffi::error::CachekitError;
 #[cfg(feature = "encryption")]
