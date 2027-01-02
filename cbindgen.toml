@@ -15,6 +15,8 @@ typedef struct CACHEKIT_CachekitEncryptor CACHEKIT_CachekitEncryptor;
 
 [export]
 prefix = "CACHEKIT_"
+# A Rust-side constant built from private ones, which C would see as undefined names.
+exclude = ["CIPHERTEXT_OVERHEAD"]
 
 [enum]
 rename_variants = "ScreamingSnakeCase"

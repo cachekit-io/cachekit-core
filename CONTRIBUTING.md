@@ -83,7 +83,7 @@ The Criterion suite in `benches/hot_path.rs` needs the `encryption` feature (`ma
 | `prescan/<size>` | `check_msgpack_structure` on the envelope, the pre-scan `retrieve` and `retrieve_data` run on every envelope their one-pass read declines |
 | `encrypt/<size>`, `decrypt/<size>` | `ZeroKnowledgeEncryptor` AES-256-GCM |
 | `keyring_decrypt/<size>` | `Keyring::decrypt_indexed`, which re-derives the tenant key (HKDF) on every call |
-| `tenant_keyring_decrypt/<size>` | `TenantKeyring::decrypt_indexed`, key derived once at `for_tenant` |
+| `tenant_keyring_decrypt/<size>` | `TenantKeyring::decrypt_indexed`, key derived and AES state built once at `for_tenant`; the gate on `PreparedKey` |
 | `hkdf` | `derive_domain_key` (takes no payload, so it has no size) |
 
 Sizes are 64 B, 1 KiB and 64 KiB. `store`, `retrieve` and `retrieve_data` also run at 40 B, below the 64-byte literals-only block threshold, and at 1 MiB. `ByteStorage` switches to its copying allocation pattern once the envelope or the compressed payload reaches 64 KiB. The 64 KiB payload compresses to a 24,702-byte envelope and never gets there; the 1 MiB one compresses to 383,893 bytes. One case at a time: `make perf-ir ARGS="--case store/1024"`. The bench binary is built with fat LTO, so its cases shape each other's code. Because both `retrieve` and `retrieve_data` call the envelope decode, it stays out of line, and `retrieve` costs 26 to 27 Ir/op more at 40 B to 1 KiB (2.8% at 40 B, rustc 1.99.1) than in a binary that calls `retrieve` alone. A consumer that calls only one of the two gets the decode inlined.
@@ -143,7 +143,9 @@ Measure page faults at 64 KiB and up, under default malloc and with `MALLOC_MMAP
 belongs where the handle is built. `Keyring::decrypt_indexed` re-derives the tenant key with HKDF
 on every call; a `TenantKeyring` from `Keyring::for_tenant` derives it once. Moving its encrypted
 reads to `TenantKeyring` took a 64 B encrypted L1 hit in cachekit-rs from 34,178 to 5,124
-instructions (−85%, [cachekit-rs#185]). Return what a pass already found: `msgpack_document_len`
+instructions (−85%, [cachekit-rs#185]). `PreparedKey` does the same for AES key setup, which
+`encrypt_aes_gcm` and `decrypt_aes_gcm` repeat on every call: −51% on a 64 B encrypt or decrypt
+([#160]). Return what a pass already found: `msgpack_document_len`
 ([#120]) hands a reader the length the structural walk computed, so rejecting trailing bytes takes
 one walk instead of two.
 
@@ -187,4 +189,5 @@ change. [#131] changed `store` and [#132] `retrieve`. [#144] says wasm32 was not
 [#131]: https://github.com/cachekit-io/cachekit-core/pull/131
 [#132]: https://github.com/cachekit-io/cachekit-core/pull/132
 [#144]: https://github.com/cachekit-io/cachekit-core/pull/144
+[#160]: https://github.com/cachekit-io/cachekit-core/pull/160
 [cachekit-rs#185]: https://github.com/cachekit-io/cachekit-rs/pull/185

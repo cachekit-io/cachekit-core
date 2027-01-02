@@ -13,11 +13,13 @@
 pub mod core;
 pub mod key_derivation;
 pub mod keyring;
+mod prepared_key;
 
 // Re-exports for convenience
 pub use core::{EncryptionError, ZeroKnowledgeEncryptor};
 pub use key_derivation::{derive_domain_key, KeyDerivationError};
 pub use keyring::{Keyring, TenantKeyring, MAX_DECRYPT_ONLY_KEYS};
+pub use prepared_key::{PreparedKey, CIPHERTEXT_OVERHEAD};
 
 /// Domain contexts for key derivation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
