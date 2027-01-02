@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.6](https://github.com/cachekit-io/cachekit-core/compare/cachekit-core-v0.7.5...cachekit-core-v0.7.6) (2027-01-02)
+
+
+### Performance Improvements
+
+* **encryption:** build the AES-256-GCM key schedule once per tenant key (LAB-7139) ([#160](https://github.com/cachekit-io/cachekit-core/issues/160)) ([9b5b35e](https://github.com/cachekit-io/cachekit-core/commit/9b5b35e6fdea5064847e1a49919759cdac294751))
+
 ## [0.7.5](https://github.com/cachekit-io/cachekit-core/compare/cachekit-core-v0.7.4...cachekit-core-v0.7.5) (2026-11-08)
 
 
